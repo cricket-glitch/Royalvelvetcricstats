@@ -1,0 +1,1418 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#241442" />
+    <title>Royal Velvet CricStats</title>
+
+    <!-- Royal Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        theme: {
+          extend: {
+            fontFamily: {
+              sans: ['"Plus Jakarta Sans"', 'sans-serif'],
+              display: ['"Cinzel"', 'serif'],
+            },
+          },
+        },
+      };
+    </script>
+
+    <!-- React, ReactDOM & Babel Standalone -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  </head>
+  <body class="bg-[#FAF8FF] text-[#1E1B2E] font-sans antialiased selection:bg-[#E5B84B] selection:text-[#241442]">
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useState, useEffect, useMemo } = React;
+
+      // --- CONSTANTS ---
+      const FORMATS = ['T8', 'T10', 'T12', 'T15'];
+      const BALL_TYPES = ['Leather Ball', 'Tennis Ball'];
+      const TROPHY_LIST = [
+        'Player of the Match',
+        'Best Batter',
+        'Best Bowler',
+        'Fighter of the Match',
+      ];
+
+      const STORAGE_KEYS = {
+        MATCHES: 'rv_cricstats_matches_v1',
+        PROFILE: 'rv_cricstats_profile_v1',
+      };
+
+      // --- ZERO-ERROR DETERMINISTIC MATH HELPERS ---
+      const safeInt = (val) => {
+        const n = parseInt(val, 10);
+        return Number.isFinite(n) && n >= 0 ? n : 0;
+      };
+
+      const oversToBalls = (oversVal) => {
+        const str = String(oversVal ?? '0').trim();
+        if (!str || isNaN(Number(str))) return 0;
+        const parts = str.split('.');
+        const completedOvers = Math.max(0, parseInt(parts[0], 10) || 0);
+        let extraBalls = 0;
+        if (parts[1] !== undefined) {
+          const digit = parseInt(parts[1].charAt(0), 10) || 0;
+          extraBalls = Math.min(5, Math.max(0, digit));
+        }
+        return completedOvers * 6 + extraBalls;
+      };
+
+      const ballsToOvers = (totalBalls) => {
+        const balls = safeInt(totalBalls);
+        const ov = Math.floor(balls / 6);
+        const rem = balls % 6;
+        return `${ov}.${rem}`;
+      };
+
+      const calcBattingAverage = (runs, innings, notOuts) => {
+        const r = safeInt(runs);
+        const inn = safeInt(innings);
+        const no = Math.min(inn, safeInt(notOuts));
+        const dismissals = inn - no;
+        if (dismissals > 0) {
+          return (r / dismissals).toFixed(2);
+        }
+        if (r > 0) {
+          return 'NO';
+        }
+        return '0.00';
+      };
+
+      const calcBattingSR = (runs, balls) => {
+        const r = safeInt(runs);
+        const b = safeInt(balls);
+        if (b <= 0) return '0.00';
+        return ((r / b) * 100).toFixed(2);
+      };
+
+      const calcBowlingEconomy = (runsConceded, ballsBowled) => {
+        const r = safeInt(runsConceded);
+        const b = safeInt(ballsBowled);
+        if (b <= 0) return '0.00';
+        return (r / (b / 6)).toFixed(2);
+      };
+
+      const calcBowlingAverage = (runsConceded, wickets) => {
+        const r = safeInt(runsConceded);
+        const w = safeInt(wickets);
+        if (w <= 0) return '0.00';
+        return (r / w).toFixed(2);
+      };
+
+      const calcBowlingSR = (ballsBowled, wickets) => {
+        const b = safeInt(ballsBowled);
+        const w = safeInt(wickets);
+        if (w <= 0) return '0.00';
+        return (b / w).toFixed(2);
+      };
+
+      const isBetterBowling = (candW, candR, currW, currR, hasCurrent) => {
+        if (!hasCurrent) return true;
+        if (candW !== currW) return candW > currW;
+        return candR < currR;
+      };
+
+      // --- AGGREGATION ENGINE ---
+      const aggregateStats = (matches) => {
+        const initBucket = () => ({
+          matches: 0,
+          batInnings: 0,
+          runs: 0,
+          ballsFaced: 0,
+          highest: 0,
+          notOuts: 0,
+          ducks: 0,
+          hundreds: 0,
+          fifties: 0,
+          thirties: 0,
+          sixes: 0,
+          fours: 0,
+          bowlInnings: 0,
+          ballsBowled: 0,
+          runsConceded: 0,
+          dots: 0,
+          maidens: 0,
+          wickets: 0,
+          threeW: 0,
+          fiveW: 0,
+          bestW: 0,
+          bestR: 0,
+          hasBest: false,
+          catches: 0,
+          stumpings: 0,
+          runouts: 0,
+          trophies: {
+            'Player of the Match': 0,
+            'Best Batter': 0,
+            'Best Bowler': 0,
+            'Fighter of the Match': 0,
+          },
+        });
+
+        const byFormat = {
+          T8: initBucket(),
+          T10: initBucket(),
+          T12: initBucket(),
+          T15: initBucket(),
+        };
+        const career = initBucket();
+
+        const applyToBucket = (b, m) => {
+          const mCount = safeInt(m.batting.matches) || 1;
+          b.matches += mCount;
+
+          // Batting
+          b.batInnings += safeInt(m.batting.innings);
+          b.runs += safeInt(m.batting.runs);
+          b.ballsFaced += safeInt(m.batting.balls);
+          b.highest = Math.max(b.highest, safeInt(m.batting.highScore), safeInt(m.batting.runs));
+          b.notOuts += safeInt(m.batting.notOuts);
+          b.ducks += safeInt(m.batting.ducks);
+          b.hundreds += safeInt(m.batting.hundreds);
+          b.fifties += safeInt(m.batting.fifties);
+          b.thirties += safeInt(m.batting.thirties);
+          b.sixes += safeInt(m.batting.sixes);
+          b.fours += safeInt(m.batting.fours);
+
+          // Bowling
+          b.bowlInnings += safeInt(m.bowling.innings);
+          b.ballsBowled += safeInt(m.bowling.balls);
+          b.runsConceded += safeInt(m.bowling.runs);
+          b.dots += safeInt(m.bowling.dots);
+          b.maidens += safeInt(m.bowling.maidens);
+          b.wickets += safeInt(m.bowling.wickets);
+          b.threeW += safeInt(m.bowling.threeW);
+          b.fiveW += safeInt(m.bowling.fiveW);
+
+          if (safeInt(m.bowling.innings) > 0 || safeInt(m.bowling.balls) > 0 || safeInt(m.bowling.wickets) > 0) {
+            const bw = safeInt(m.bowling.bestWickets);
+            const br = safeInt(m.bowling.bestRuns);
+            if (isBetterBowling(bw, br, b.bestW, b.bestR, b.hasBest)) {
+              b.bestW = bw;
+              b.bestR = br;
+              b.hasBest = true;
+            }
+          }
+
+          // Fielding
+          b.catches += safeInt(m.fielding.catches);
+          b.stumpings += safeInt(m.fielding.stumpings);
+          b.runouts += safeInt(m.fielding.runouts);
+
+          // Trophies
+          if (Array.isArray(m.trophies)) {
+            m.trophies.forEach((t) => {
+              if (b.trophies[t] !== undefined) {
+                b.trophies[t] += 1;
+              }
+            });
+          }
+        };
+
+        matches.forEach((m) => {
+          applyToBucket(career, m);
+          if (byFormat[m.format]) {
+            applyToBucket(byFormat[m.format], m);
+          }
+        });
+
+        const finalizeBucket = (b) => ({
+          ...b,
+          batAverage: calcBattingAverage(b.runs, b.batInnings, b.notOuts),
+          batSR: calcBattingSR(b.runs, b.ballsFaced),
+          oversFormatted: ballsToOvers(b.ballsBowled),
+          bowlAverage: calcBowlingAverage(b.runsConceded, b.wickets),
+          bowlEconomy: calcBowlingEconomy(b.runsConceded, b.ballsBowled),
+          bowlSR: calcBowlingSR(b.ballsBowled, b.wickets),
+          bestBowling: b.hasBest ? `${b.bestW}/${b.bestR}` : '0/0',
+          totalTrophies: Object.values(b.trophies).reduce((acc, v) => acc + v, 0),
+        });
+
+        return {
+          career: finalizeBucket(career),
+          byFormat: {
+            T8: finalizeBucket(byFormat.T8),
+            T10: finalizeBucket(byFormat.T10),
+            T12: finalizeBucket(byFormat.T12),
+            T15: finalizeBucket(byFormat.T15),
+          },
+        };
+      };
+
+      // --- INITIAL FORM FACTORY ---
+      const createEmptyForm = () => ({
+        format: 'T10',
+        ballType: 'Leather Ball',
+        // Batting
+        matches: '1',
+        batInnings: '1',
+        runs: '0',
+        balls: '0',
+        fours: '0',
+        sixes: '0',
+        thirties: '0',
+        fifties: '0',
+        hundreds: '0',
+        highScore: '0',
+        notOuts: '0',
+        isNotOut: false,
+        isDuck: false,
+        // Bowling
+        bowlInnings: '0',
+        overs: '0.0',
+        bowlRuns: '0',
+        maidens: '0',
+        wickets: '0',
+        threeW: '0',
+        fiveW: '0',
+        bestWickets: '0',
+        bestRuns: '0',
+        dotBalls: '0',
+        // Fielding
+        catches: '0',
+        stumpings: '0',
+        runouts: '0',
+        // Trophies
+        trophies: [],
+      });
+
+      // --- SVG ICONS ---
+      const CrownIcon = ({ className = 'w-5 h-5' }) => (
+        <svg className={className} viewBox="0 0 24 24" fill="currentColor">
+          <path d="M5 16L3 5l5.5 5L12 4l3.5 6L21 5l-2 11H5zm14 3c0 .6-.4 1-1 1H6c-.6 0-1-.4-1-1v-1h14v1z" />
+        </svg>
+      );
+
+      const TrophyIcon = ({ className = 'w-5 h-5' }) => (
+        <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+          <path strokeLinecap="round" strokeLinejoin="round" d="M6 9H4.5a2.5 2.5 0 010-5H6m12 5h1.5a2.5 2.5 0 000-5H18M4 22h16M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22m7-7.34V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22M18 2H6v7a6 6 0 0012 0V2z" />
+        </svg>
+      );
+
+      // --- MAIN APPLICATION ---
+      function App() {
+        const [activeTab, setActiveTab] = useState('Home');
+        const [statsSubTab, setStatsSubTab] = useState('BAT');
+
+        const [profile, setProfile] = useState(() => {
+          try {
+            const saved = localStorage.getItem(STORAGE_KEYS.PROFILE);
+            return saved
+              ? JSON.parse(saved)
+              : { name: 'Aarav Sharma', role: 'All-Rounder • Right-Hand Bat' };
+          } catch {
+            return { name: 'Aarav Sharma', role: 'All-Rounder • Right-Hand Bat' };
+          }
+        });
+        const [isEditingProfile, setIsEditingProfile] = useState(false);
+
+        const [matches, setMatches] = useState(() => {
+          try {
+            const saved = localStorage.getItem(STORAGE_KEYS.MATCHES);
+            return saved ? JSON.parse(saved) : [];
+          } catch {
+            return [];
+          }
+        });
+
+        const [form, setForm] = useState(createEmptyForm);
+        const [justSaved, setJustSaved] = useState(false);
+
+        useEffect(() => {
+          try {
+            localStorage.setItem(STORAGE_KEYS.MATCHES, JSON.stringify(matches));
+          } catch (e) {
+            console.error('Failed saving matches:', e);
+          }
+        }, [matches]);
+
+        useEffect(() => {
+          try {
+            localStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(profile));
+          } catch (e) {
+            console.error('Failed saving profile:', e);
+          }
+        }, [profile]);
+
+        const aggregated = useMemo(() => aggregateStats(matches), [matches]);
+
+        // --- SMART BATTING & BOWLING INPUT HANDLERS ---
+        const handleRunsChange = (val) => {
+          const r = safeInt(val);
+          const isThirty = r >= 30 && r <= 49 ? '1' : '0';
+          const isFifty = r >= 50 && r <= 99 ? '1' : '0';
+          const isHundred = r >= 100 ? '1' : '0';
+          const autoDuck = r === 0 && !form.isNotOut && safeInt(form.batInnings) > 0 && safeInt(form.balls) > 0;
+
+          setForm((prev) => ({
+            ...prev,
+            runs: val,
+            highScore: String(r),
+            thirties: isThirty,
+            fifties: isFifty,
+            hundreds: isHundred,
+            isDuck: r > 0 ? false : autoDuck ? true : prev.isDuck,
+          }));
+        };
+
+        const handleNotOutToggle = (nextNotOut) => {
+          const r = safeInt(form.runs);
+          const inn = safeInt(form.batInnings);
+          setForm((prev) => ({
+            ...prev,
+            isNotOut: nextNotOut,
+            notOuts: nextNotOut ? String(Math.max(1, safeInt(prev.notOuts))) : '0',
+            isDuck: nextNotOut ? false : r === 0 && inn > 0,
+          }));
+        };
+
+        const handleDuckToggle = (nextDuck) => {
+          setForm((prev) => ({
+            ...prev,
+            isDuck: nextDuck,
+            runs: nextDuck ? '0' : prev.runs,
+            highScore: nextDuck ? '0' : prev.highScore,
+            thirties: nextDuck ? '0' : prev.thirties,
+            fifties: nextDuck ? '0' : prev.fifties,
+            hundreds: nextDuck ? '0' : prev.hundreds,
+            isNotOut: nextDuck ? false : prev.isNotOut,
+            notOuts: nextDuck ? '0' : prev.notOuts,
+          }));
+        };
+
+        const handleWicketsChange = (val) => {
+          const w = safeInt(val);
+          const is3w = w >= 3 && w <= 4 ? '1' : '0';
+          const is5w = w >= 5 ? '1' : '0';
+          setForm((prev) => ({
+            ...prev,
+            wickets: val,
+            threeW: is3w,
+            fiveW: is5w,
+            bestWickets: val,
+          }));
+        };
+
+        const handleBowlRunsChange = (val) => {
+          setForm((prev) => ({
+            ...prev,
+            bowlRuns: val,
+            bestRuns: val,
+          }));
+        };
+
+        const toggleTrophy = (trophyName) => {
+          setForm((prev) => {
+            const exists = prev.trophies.includes(trophyName);
+            return {
+              ...prev,
+              trophies: exists
+                ? prev.trophies.filter((t) => t !== trophyName)
+                : [...prev.trophies, trophyName],
+            };
+          });
+        };
+
+        const handleSaveMatch = (e) => {
+          e.preventDefault();
+
+          const batInn = safeInt(form.batInnings);
+          const runsVal = safeInt(form.runs);
+          const ballsVal = safeInt(form.balls);
+          const resolvedNotOuts = form.isNotOut
+            ? Math.min(batInn || 1, Math.max(1, safeInt(form.notOuts)))
+            : Math.min(batInn, safeInt(form.notOuts));
+          const resolvedDucks =
+            form.isDuck || (runsVal === 0 && batInn > 0 && resolvedNotOuts < batInn && ballsVal > 0)
+              ? 1
+              : 0;
+
+          const bowledBalls = oversToBalls(form.overs);
+          const bowlInn =
+            safeInt(form.bowlInnings) > 0
+              ? safeInt(form.bowlInnings)
+              : bowledBalls > 0 || safeInt(form.wickets) > 0
+              ? 1
+              : 0;
+
+          const newRecord = {
+            id: `match_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            matchNumber: matches.length + 1,
+            date: new Date().toLocaleDateString('en-IN', {
+              day: '2-digit',
+              month: 'short',
+              year: 'numeric',
+            }),
+            format: form.format,
+            ballType: form.ballType,
+            batting: {
+              matches: Math.max(1, safeInt(form.matches)),
+              innings: batInn,
+              runs: runsVal,
+              balls: ballsVal,
+              fours: safeInt(form.fours),
+              sixes: safeInt(form.sixes),
+              thirties: safeInt(form.thirties),
+              fifties: safeInt(form.fifties),
+              hundreds: safeInt(form.hundreds),
+              highScore: Math.max(runsVal, safeInt(form.highScore)),
+              notOuts: resolvedNotOuts,
+              ducks: resolvedDucks,
+              isNotOut: form.isNotOut,
+            },
+            bowling: {
+              innings: bowlInn,
+              oversInput: form.overs,
+              balls: bowledBalls,
+              runs: safeInt(form.bowlRuns),
+              maidens: safeInt(form.maidens),
+              dots: safeInt(form.dotBalls),
+              wickets: safeInt(form.wickets),
+              threeW: safeInt(form.threeW),
+              fiveW: safeInt(form.fiveW),
+              bestWickets: safeInt(form.bestWickets),
+              bestRuns: safeInt(form.bestRuns),
+            },
+            fielding: {
+              catches: safeInt(form.catches),
+              stumpings: safeInt(form.stumpings),
+              runouts: safeInt(form.runouts),
+            },
+            trophies: [...form.trophies],
+          };
+
+          setMatches((prev) => [newRecord, ...prev]);
+          setJustSaved(true);
+        };
+
+        const handleAddNextMatch = () => {
+          setForm(createEmptyForm());
+          setJustSaved(false);
+        };
+
+        const handleDeleteMatch = (id) => {
+          setMatches((prev) => prev.filter((m) => m.id !== id));
+        };
+
+        const { career, byFormat } = aggregated;
+
+        return (
+          <div className="min-h-screen bg-[#FAF8FF] text-[#1E1B2E] flex flex-col">
+            {/* TOP ROYAL HEADER */}
+            <header className="bg-gradient-to-r from-[#241442] via-[#3A1C6E] to-[#241442] text-white shadow-lg border-b-2 border-[#E5B84B]">
+              <div className="max-w-4xl mx-auto px-4 py-3.5 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-[#E5B84B] text-[#241442] flex items-center justify-center shadow-md">
+                    <CrownIcon className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h1 className="font-display text-lg sm:text-xl font-bold tracking-wide text-[#F3D27A]">
+                      Royal Velvet CricStats
+                    </h1>
+                    <p className="text-[11px] text-purple-200 tracking-wider uppercase">
+                      Career Analytics & Match Vault
+                    </p>
+                  </div>
+                </div>
+                <div className="hidden sm:flex items-center gap-2 bg-[#241442]/80 border border-[#E5B84B]/40 px-3 py-1.5 rounded-full text-xs">
+                  <span className="w-2 h-2 rounded-full bg-[#E5B84B]"></span>
+                  <span className="text-[#F3D27A] font-semibold">
+                    {career.matches} {career.matches === 1 ? 'Match' : 'Matches'} Logged
+                  </span>
+                </div>
+              </div>
+
+              {/* STRICTLY 3 MAIN NAVIGATION TABS */}
+              <nav className="max-w-4xl mx-auto px-4">
+                <div className="grid grid-cols-3 gap-1.5 pt-1">
+                  {['Home', 'Match', 'Stats'].map((tab) => {
+                    const isActive = activeTab === tab;
+                    return (
+                      <button
+                        key={tab}
+                        onClick={() => setActiveTab(tab)}
+                        className={`py-2.5 text-sm font-bold tracking-wide rounded-t-xl transition-all ${
+                          isActive
+                            ? 'bg-[#FAF8FF] text-[#241442] border-t-2 border-x-2 border-[#E5B84B] shadow-sm'
+                            : 'bg-[#241442]/60 text-purple-200 hover:text-white hover:bg-[#3A1C6E]'
+                        }`}
+                      >
+                        {tab}
+                      </button>
+                    );
+                  })}
+                </div>
+              </nav>
+            </header>
+
+            {/* MAIN CONTENT */}
+            <main className="flex-1 max-w-4xl w-full mx-auto px-4 py-6 space-y-6">
+              {/* ==================== PAGE 1: HOME ==================== */}
+              {activeTab === 'Home' && (
+                <div className="space-y-6">
+                  {/* TOP MAIN CAREER SUMMARY CARD */}
+                  <section className="rounded-2xl bg-gradient-to-br from-[#241442] via-[#3A1C6E] to-[#241442] text-white p-6 shadow-xl border border-[#E5B84B]/50 relative overflow-hidden">
+                    <div className="absolute -right-8 -top-8 w-36 h-36 rounded-full bg-[#E5B84B]/10 blur-xl pointer-events-none" />
+                    <div className="flex items-center justify-between mb-4">
+                      <span className="text-xs font-bold uppercase tracking-widest text-[#F3D27A] flex items-center gap-1.5">
+                        <CrownIcon className="w-4 h-4 text-[#E5B84B]" />
+                        Career Headline Summary
+                      </span>
+                      <span className="text-xs bg-[#E5B84B]/20 text-[#F3D27A] border border-[#E5B84B]/40 px-2.5 py-0.5 rounded-full font-semibold">
+                        All Formats (T8–T15)
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-3 sm:gap-5 text-center">
+                      <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3.5 sm:p-4 border border-[#E5B84B]/30">
+                        <div className="text-2xl sm:text-4xl font-extrabold text-[#F3D27A]">
+                          {career.matches}
+                        </div>
+                        <div className="text-xs sm:text-sm font-semibold text-purple-100 mt-1">
+                          Total Matches
+                        </div>
+                      </div>
+                      <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3.5 sm:p-4 border border-[#E5B84B]/30">
+                        <div className="text-2xl sm:text-4xl font-extrabold text-white">
+                          {career.runs}
+                        </div>
+                        <div className="text-xs sm:text-sm font-semibold text-purple-100 mt-1">
+                          Total Runs
+                        </div>
+                      </div>
+                      <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3.5 sm:p-4 border border-[#E5B84B]/30">
+                        <div className="text-2xl sm:text-4xl font-extrabold text-[#F3D27A]">
+                          {career.wickets}
+                        </div>
+                        <div className="text-xs sm:text-sm font-semibold text-purple-100 mt-1">
+                          Total Wickets
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* PLAYER PROFILE / OVERVIEW HEADER */}
+                  <section className="bg-white rounded-2xl border border-[#E4DDF5] p-5 shadow-sm">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#E4DDF5]">
+                      <div className="flex items-center gap-3.5">
+                        <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#241442] to-[#3A1C6E] text-[#E5B84B] font-display font-bold text-xl flex items-center justify-center border-2 border-[#E5B84B] shadow">
+                          {(profile.name || 'P').charAt(0).toUpperCase()}
+                        </div>
+                        {isEditingProfile ? (
+                          <div className="space-y-1.5 flex-1">
+                            <input
+                              type="text"
+                              value={profile.name}
+                              onChange={(e) => setProfile({ ...profile, name: e.target.value })}
+                              className="w-full px-2.5 py-1 text-sm font-bold border border-[#3A1C6E] rounded-lg focus:outline-none"
+                              placeholder="Player Name"
+                            />
+                            <input
+                              type="text"
+                              value={profile.role}
+                              onChange={(e) => setProfile({ ...profile, role: e.target.value })}
+                              className="w-full px-2.5 py-1 text-xs border border-[#E4DDF5] rounded-lg focus:outline-none"
+                              placeholder="Player Role"
+                            />
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <h2 className="text-lg font-extrabold text-[#241442]">
+                                {profile.name}
+                              </h2>
+                              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#E5B84B]/25 text-[#241442] border border-[#E5B84B]">
+                                Player Overview
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#3A1C6E] font-medium mt-0.5">
+                              {profile.role}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        onClick={() => setIsEditingProfile(!isEditingProfile)}
+                        className="self-start sm:self-center text-xs font-bold px-3.5 py-1.5 rounded-lg bg-[#FAF8FF] text-[#3A1C6E] border border-[#E4DDF5] hover:border-[#E5B84B] hover:bg-[#E5B84B]/15 transition"
+                      >
+                        {isEditingProfile ? 'Done' : 'Edit Profile'}
+                      </button>
+                    </div>
+
+                    {/* 3 SIDE-BY-SIDE SUMMARY CARDS: BATTING, BOWLING, FIELDING */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-5">
+                      {/* 1. BATTING CARD */}
+                      <div className="rounded-xl bg-[#FAF8FF] border border-[#E4DDF5] p-4">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#3A1C6E]">
+                            Batting
+                          </h3>
+                          <span className="w-2 h-2 rounded-full bg-[#E5B84B]"></span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 text-center">
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#241442]">
+                              {career.runs}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">Runs</div>
+                          </div>
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#3A1C6E]">
+                              {career.batAverage}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">Average</div>
+                          </div>
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#241442]">
+                              {career.highest}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">High Score</div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 2. BOWLING CARD */}
+                      <div className="rounded-xl bg-[#FAF8FF] border border-[#E4DDF5] p-4">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#3A1C6E]">
+                            Bowling
+                          </h3>
+                          <span className="w-2 h-2 rounded-full bg-[#E5B84B]"></span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 text-center">
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#241442]">
+                              {career.wickets}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">Wickets</div>
+                          </div>
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#3A1C6E]">
+                              {career.bowlAverage}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">Average</div>
+                          </div>
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#241442]">
+                              {career.bestBowling}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">Best</div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 3. FIELDING CARD */}
+                      <div className="rounded-xl bg-[#FAF8FF] border border-[#E4DDF5] p-4">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#3A1C6E]">
+                            Fielding
+                          </h3>
+                          <span className="w-2 h-2 rounded-full bg-[#E5B84B]"></span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 text-center">
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#241442]">
+                              {career.catches}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">Catches</div>
+                          </div>
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#3A1C6E]">
+                              {career.stumpings}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">Stumpings</div>
+                          </div>
+                          <div className="bg-white rounded-lg p-2.5 border border-[#E4DDF5]">
+                            <div className="text-base font-extrabold text-[#241442]">
+                              {career.runouts}
+                            </div>
+                            <div className="text-[11px] font-semibold text-gray-500">Runouts</div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* SAVED MATCHES LIST */}
+                  <section className="bg-white rounded-2xl border border-[#E4DDF5] p-5 shadow-sm">
+                    <div className="flex items-center justify-between mb-4">
+                      <div>
+                        <h3 className="text-base font-extrabold text-[#241442]">
+                          Saved Match Logs
+                        </h3>
+                        <p className="text-xs text-gray-500">
+                          Individual match entries persisted locally
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => setActiveTab('Match')}
+                        className="px-3.5 py-2 rounded-xl bg-[#E5B84B] hover:bg-[#F3D27A] text-[#241442] text-xs font-extrabold shadow-sm transition"
+                      >
+                        + Log Match
+                      </button>
+                    </div>
+
+                    {matches.length === 0 ? (
+                      <div className="text-center py-8 px-4 rounded-xl bg-[#FAF8FF] border border-dashed border-[#E4DDF5]">
+                        <p className="text-sm font-semibold text-[#3A1C6E]">
+                          No matches logged yet.
+                        </p>
+                        <p className="text-xs text-gray-500 mt-1">
+                          Go to the <span className="font-bold">Match</span> tab to record your first innings & spell.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {matches.map((m, idx) => (
+                          <div
+                            key={m.id}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-[#FAF8FF] border border-[#E4DDF5] hover:border-[#3A1C6E]/40 transition"
+                          >
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-2 py-0.5 rounded-md bg-[#241442] text-[#F3D27A] text-xs font-bold">
+                                  #{matches.length - idx} • {m.format}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-md bg-white border border-[#E4DDF5] text-[#3A1C6E] text-xs font-semibold">
+                                  {m.ballType}
+                                </span>
+                                <span className="text-xs text-gray-500">{m.date}</span>
+                              </div>
+                              <div className="text-xs sm:text-sm font-semibold text-[#1E1B2E] flex flex-wrap gap-x-4 gap-y-1 pt-0.5">
+                                <span>
+                                  Bat:{' '}
+                                  <strong className="text-[#241442]">
+                                    {m.batting.runs}
+                                    {m.batting.isNotOut ? '*' : ''}
+                                  </strong>{' '}
+                                  ({m.batting.balls}b)
+                                </span>
+                                <span>
+                                  Bowl:{' '}
+                                  <strong className="text-[#3A1C6E]">
+                                    {m.bowling.wickets}/{m.bowling.runs}
+                                  </strong>{' '}
+                                  ({ballsToOvers(m.bowling.balls)} ov, {m.bowling.dots} dots)
+                                </span>
+                                <span>
+                                  Field:{' '}
+                                  <strong>
+                                    {m.fielding.catches}c {m.fielding.stumpings}st {m.fielding.runouts}ro
+                                  </strong>
+                                </span>
+                              </div>
+                              {m.trophies?.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 pt-1">
+                                  {m.trophies.map((t) => (
+                                    <span
+                                      key={t}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E5B84B]/25 text-[#241442] border border-[#E5B84B] text-[11px] font-bold"
+                                    >
+                                      🏆 {t}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            <button
+                              onClick={() => handleDeleteMatch(m.id)}
+                              className="self-end sm:self-center px-3 py-1.5 rounded-lg text-xs font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition"
+                              title="Delete match entry"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              )}
+
+              {/* ==================== PAGE 2: MATCH ==================== */}
+              {activeTab === 'Match' && (
+                <div className="space-y-5">
+                  {justSaved && (
+                    <div className="rounded-2xl bg-gradient-to-r from-[#241442] to-[#3A1C6E] text-white p-5 border-2 border-[#E5B84B] shadow-lg flex flex-col sm:flex-row items-center justify-between gap-4">
+                      <div>
+                        <div className="text-sm font-extrabold text-[#F3D27A] flex items-center gap-2">
+                          <span>✓ Match Saved Successfully!</span>
+                        </div>
+                        <p className="text-xs text-purple-100 mt-1">
+                          All career averages, strike rates, overs, and trophies have been updated.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleAddNextMatch}
+                        className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#E5B84B] hover:bg-[#F3D27A] text-[#241442] font-extrabold text-sm shadow transition"
+                      >
+                        Add Next Match Data →
+                      </button>
+                    </div>
+                  )}
+
+                  <form onSubmit={handleSaveMatch} className="space-y-5">
+                    {/* FORMAT & BALL TYPE SELECTORS */}
+                    <div className="bg-white rounded-2xl border border-[#E4DDF5] p-5 shadow-sm space-y-4">
+                      <h2 className="text-base font-extrabold text-[#241442] border-b border-[#E4DDF5] pb-2.5">
+                        Match Setup
+                      </h2>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label className="block text-xs font-bold uppercase tracking-wider text-[#3A1C6E] mb-2">
+                            Format
+                          </label>
+                          <div className="grid grid-cols-4 gap-2">
+                            {FORMATS.map((fmt) => (
+                              <button
+                                key={fmt}
+                                type="button"
+                                onClick={() => setForm({ ...form, format: fmt })}
+                                className={`py-2 rounded-xl text-xs font-extrabold border transition ${
+                                  form.format === fmt
+                                    ? 'bg-[#241442] text-[#F3D27A] border-[#E5B84B] shadow'
+                                    : 'bg-[#FAF8FF] text-[#1E1B2E] border-[#E4DDF5] hover:border-[#3A1C6E]'
+                                }`}
+                              >
+                                {fmt}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold uppercase tracking-wider text-[#3A1C6E] mb-2">
+                            Ball Type
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            {BALL_TYPES.map((bt) => (
+                              <button
+                                key={bt}
+                                type="button"
+                                onClick={() => setForm({ ...form, ballType: bt })}
+                                className={`py-2 px-3 rounded-xl text-xs font-extrabold border transition ${
+                                  form.ballType === bt
+                                    ? 'bg-[#3A1C6E] text-[#F3D27A] border-[#E5B84B] shadow'
+                                    : 'bg-[#FAF8FF] text-[#1E1B2E] border-[#E4DDF5] hover:border-[#3A1C6E]'
+                                }`}
+                              >
+                                {bt}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* BATTING DATA INPUTS */}
+                    <div className="bg-white rounded-2xl border border-[#E4DDF5] p-5 shadow-sm space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4DDF5] pb-2.5">
+                        <h3 className="text-base font-extrabold text-[#241442]">Batting Data</h3>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleNotOutToggle(!form.isNotOut)}
+                            className={`px-3 py-1 rounded-lg text-xs font-extrabold border transition ${
+                              form.isNotOut
+                                ? 'bg-[#E5B84B] text-[#241442] border-[#241442]'
+                                : 'bg-[#FAF8FF] text-[#3A1C6E] border-[#E4DDF5]'
+                            }`}
+                          >
+                            {form.isNotOut ? 'Status: NOT OUT' : 'Status: OUT'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDuckToggle(!form.isDuck)}
+                            className={`px-3 py-1 rounded-lg text-xs font-extrabold border transition ${
+                              form.isDuck
+                                ? 'bg-[#241442] text-[#F3D27A] border-[#E5B84B]'
+                                : 'bg-[#FAF8FF] text-[#3A1C6E] border-[#E4DDF5]'
+                            }`}
+                          >
+                            Duck: {form.isDuck ? 'YES (1)' : 'NO'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <InputBox
+                          label="Matches"
+                          value={form.matches}
+                          onChange={(v) => setForm({ ...form, matches: v })}
+                        />
+                        <InputBox
+                          label="Innings"
+                          value={form.batInnings}
+                          onChange={(v) => setForm({ ...form, batInnings: v })}
+                        />
+                        <InputBox
+                          label="Runs"
+                          value={form.runs}
+                          onChange={handleRunsChange}
+                        />
+                        <InputBox
+                          label="Balls"
+                          value={form.balls}
+                          onChange={(v) => setForm({ ...form, balls: v })}
+                        />
+                        <InputBox
+                          label="Fours (4s)"
+                          value={form.fours}
+                          onChange={(v) => setForm({ ...form, fours: v })}
+                        />
+                        <InputBox
+                          label="Sixes (6s)"
+                          value={form.sixes}
+                          onChange={(v) => setForm({ ...form, sixes: v })}
+                        />
+                        <InputBox
+                          label="30s"
+                          value={form.thirties}
+                          onChange={(v) => setForm({ ...form, thirties: v })}
+                        />
+                        <InputBox
+                          label="50s"
+                          value={form.fifties}
+                          onChange={(v) => setForm({ ...form, fifties: v })}
+                        />
+                        <InputBox
+                          label="100s"
+                          value={form.hundreds}
+                          onChange={(v) => setForm({ ...form, hundreds: v })}
+                        />
+                        <InputBox
+                          label="High Score"
+                          value={form.highScore}
+                          onChange={(v) => setForm({ ...form, highScore: v })}
+                        />
+                        <InputBox
+                          label="Not Outs"
+                          value={form.notOuts}
+                          onChange={(v) =>
+                            setForm({
+                              ...form,
+                              notOuts: v,
+                              isNotOut: safeInt(v) > 0,
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    {/* BOWLING DATA INPUTS */}
+                    <div className="bg-white rounded-2xl border border-[#E4DDF5] p-5 shadow-sm space-y-4">
+                      <div className="flex items-center justify-between border-b border-[#E4DDF5] pb-2.5">
+                        <h3 className="text-base font-extrabold text-[#241442]">Bowling Data</h3>
+                        <span className="text-xs font-semibold text-[#3A1C6E]">
+                          Legal Balls: {oversToBalls(form.overs)}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <InputBox
+                          label="Innings"
+                          value={form.bowlInnings}
+                          onChange={(v) => setForm({ ...form, bowlInnings: v })}
+                        />
+                        <InputBox
+                          label="Overs (e.g. 5 or 3.4)"
+                          type="text"
+                          value={form.overs}
+                          onChange={(v) => setForm({ ...form, overs: v })}
+                        />
+                        <InputBox
+                          label="Runs Conceded"
+                          value={form.bowlRuns}
+                          onChange={handleBowlRunsChange}
+                        />
+                        <InputBox
+                          label="Maiden Overs"
+                          value={form.maidens}
+                          onChange={(v) => setForm({ ...form, maidens: v })}
+                        />
+                        <InputBox
+                          label="Dot Balls"
+                          value={form.dotBalls}
+                          onChange={(v) => setForm({ ...form, dotBalls: v })}
+                        />
+                        <InputBox
+                          label="Wickets"
+                          value={form.wickets}
+                          onChange={handleWicketsChange}
+                        />
+                        <InputBox
+                          label="3 Wickets (3w)"
+                          value={form.threeW}
+                          onChange={(v) => setForm({ ...form, threeW: v })}
+                        />
+                        <InputBox
+                          label="5 Wickets (5w)"
+                          value={form.fiveW}
+                          onChange={(v) => setForm({ ...form, fiveW: v })}
+                        />
+                        <InputBox
+                          label="Best-Bowl Wickets"
+                          value={form.bestWickets}
+                          onChange={(v) => setForm({ ...form, bestWickets: v })}
+                        />
+                        <InputBox
+                          label="Best-Bowl Runs"
+                          value={form.bestRuns}
+                          onChange={(v) => setForm({ ...form, bestRuns: v })}
+                        />
+                      </div>
+                    </div>
+
+                    {/* FIELDING DATA INPUTS */}
+                    <div className="bg-white rounded-2xl border border-[#E4DDF5] p-5 shadow-sm space-y-4">
+                      <h3 className="text-base font-extrabold text-[#241442] border-b border-[#E4DDF5] pb-2.5">
+                        Fielding Data
+                      </h3>
+                      <div className="grid grid-cols-3 gap-3">
+                        <InputBox
+                          label="Catches"
+                          value={form.catches}
+                          onChange={(v) => setForm({ ...form, catches: v })}
+                        />
+                        <InputBox
+                          label="Stumpings"
+                          value={form.stumpings}
+                          onChange={(v) => setForm({ ...form, stumpings: v })}
+                        />
+                        <InputBox
+                          label="Runouts"
+                          value={form.runouts}
+                          onChange={(v) => setForm({ ...form, runouts: v })}
+                        />
+                      </div>
+                    </div>
+
+                    {/* TROPHIES WON IN THIS MATCH */}
+                    <div className="bg-white rounded-2xl border border-[#E4DDF5] p-5 shadow-sm space-y-3">
+                      <h3 className="text-base font-extrabold text-[#241442] border-b border-[#E4DDF5] pb-2.5">
+                        Trophies Won in This Match
+                      </h3>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {TROPHY_LIST.map((trophy) => {
+                          const selected = form.trophies.includes(trophy);
+                          return (
+                            <button
+                              key={trophy}
+                              type="button"
+                              onClick={() => toggleTrophy(trophy)}
+                              className={`flex items-center justify-between px-4 py-3 rounded-xl border text-left text-xs sm:text-sm font-bold transition ${
+                                selected
+                                  ? 'bg-[#241442] text-[#F3D27A] border-[#E5B84B] shadow'
+                                  : 'bg-[#FAF8FF] text-[#1E1B2E] border-[#E4DDF5] hover:border-[#3A1C6E]'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2">
+                                <TrophyIcon
+                                  className={`w-4 h-4 ${
+                                    selected ? 'text-[#E5B84B]' : 'text-[#3A1C6E]'
+                                  }`}
+                                />
+                                {trophy}
+                              </span>
+                              <span
+                                className={`w-5 h-5 rounded-full flex items-center justify-center text-xs ${
+                                  selected
+                                    ? 'bg-[#E5B84B] text-[#241442]'
+                                    : 'border border-gray-300 text-transparent'
+                                }`}
+                              >
+                                ✓
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* SAVE BUTTON */}
+                    <div className="flex flex-col sm:flex-row gap-3">
+                      <button
+                        type="submit"
+                        className="flex-1 py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#E5B84B] to-[#F3D27A] hover:brightness-105 text-[#241442] font-extrabold text-base tracking-wide shadow-lg border border-[#241442]/20 transition"
+                      >
+                        SAVE MATCH RECORD
+                      </button>
+                      {justSaved && (
+                        <button
+                          type="button"
+                          onClick={handleAddNextMatch}
+                          className="py-3.5 px-6 rounded-2xl bg-[#241442] text-[#F3D27A] font-extrabold text-sm border border-[#E5B84B] shadow transition"
+                        >
+                          Add Next Match Data
+                        </button>
+                      )}
+                    </div>
+                  </form>
+                </div>
+              )}
+
+              {/* ==================== PAGE 3: STATS ==================== */}
+              {activeTab === 'Stats' && (
+                <div className="space-y-5">
+                  {/* TOP CATEGORY SELECTOR: 4 TABS */}
+                  <div className="grid grid-cols-4 gap-2 bg-[#241442] p-1.5 rounded-2xl border border-[#E5B84B]/40 shadow">
+                    {['BAT', 'BOWL', 'FIELD', 'TROPHIES'].map((cat) => {
+                      const active = statsSubTab === cat;
+                      return (
+                        <button
+                          key={cat}
+                          onClick={() => setStatsSubTab(cat)}
+                          className={`py-2.5 rounded-xl text-xs sm:text-sm font-extrabold tracking-wider transition ${
+                            active
+                              ? 'bg-[#E5B84B] text-[#241442] shadow'
+                              : 'text-purple-200 hover:text-white hover:bg-[#3A1C6E]'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* BAT MATRIX */}
+                  {statsSubTab === 'BAT' && (
+                    <MatrixCard
+                      title="Batting Career Matrix"
+                      subtitle="Format-wise breakdown (Left to Right)"
+                      rows={[
+                        { label: 'Matches', getValue: (b) => b.matches },
+                        { label: 'Innings', getValue: (b) => b.batInnings },
+                        { label: 'Runs', getValue: (b) => b.runs, highlight: true },
+                        { label: 'Balls', getValue: (b) => b.ballsFaced },
+                        { label: 'Highest', getValue: (b) => b.highest },
+                        { label: 'Average', getValue: (b) => b.batAverage, highlight: true },
+                        { label: 'SR', getValue: (b) => b.batSR },
+                        { label: 'Not Out', getValue: (b) => b.notOuts },
+                        { label: 'Ducks', getValue: (b) => b.ducks },
+                        { label: '100s', getValue: (b) => b.hundreds },
+                        { label: '50s', getValue: (b) => b.fifties },
+                        { label: '30s', getValue: (b) => b.thirties },
+                        { label: '6s', getValue: (b) => b.sixes },
+                        { label: '4s', getValue: (b) => b.fours },
+                      ]}
+                      byFormat={byFormat}
+                    />
+                  )}
+
+                  {/* BOWL MATRIX */}
+                  {statsSubTab === 'BOWL' && (
+                    <MatrixCard
+                      title="Bowling Career Matrix"
+                      subtitle="Format-wise breakdown (Left to Right)"
+                      rows={[
+                        { label: 'Matches', getValue: (b) => b.matches },
+                        { label: 'Innings', getValue: (b) => b.bowlInnings },
+                        { label: 'Balls', getValue: (b) => b.ballsBowled },
+                        { label: 'Runs', getValue: (b) => b.runsConceded },
+                        { label: 'Dots', getValue: (b) => b.dots },
+                        { label: 'Maidens', getValue: (b) => b.maidens },
+                        { label: 'Wickets', getValue: (b) => b.wickets, highlight: true },
+                        { label: 'Average', getValue: (b) => b.bowlAverage },
+                        { label: 'Economy', getValue: (b) => b.bowlEconomy, highlight: true },
+                        { label: 'Best', getValue: (b) => b.bestBowling },
+                        { label: 'SR', getValue: (b) => b.bowlSR },
+                        { label: '3w', getValue: (b) => b.threeW },
+                        { label: '5w', getValue: (b) => b.fiveW },
+                      ]}
+                      byFormat={byFormat}
+                    />
+                  )}
+
+                  {/* FIELD MATRIX */}
+                  {statsSubTab === 'FIELD' && (
+                    <MatrixCard
+                      title="Fielding Career Matrix"
+                      subtitle="Format-wise breakdown (Left to Right)"
+                      rows={[
+                        { label: 'Catches', getValue: (b) => b.catches, highlight: true },
+                        { label: 'Stumpings', getValue: (b) => b.stumpings },
+                        { label: 'Runouts', getValue: (b) => b.runouts },
+                      ]}
+                      byFormat={byFormat}
+                    />
+                  )}
+
+                  {/* TROPHIES MATRIX */}
+                  {statsSubTab === 'TROPHIES' && (
+                    <div className="space-y-4">
+                      <div className="rounded-2xl bg-gradient-to-r from-[#241442] to-[#3A1C6E] text-white p-5 border border-[#E5B84B]/50 flex items-center justify-between shadow-md">
+                        <div className="flex items-center gap-3">
+                          <div className="w-11 h-11 rounded-xl bg-[#E5B84B] text-[#241442] flex items-center justify-center shadow">
+                            <TrophyIcon className="w-6 h-6" />
+                          </div>
+                          <div>
+                            <h3 className="text-sm font-extrabold uppercase tracking-wider text-[#F3D27A]">
+                              Total Trophies Won
+                            </h3>
+                            <p className="text-xs text-purple-200">
+                              Across all formats (T8, T10, T12, T15)
+                            </p>
+                          </div>
+                        </div>
+                        <div className="text-3xl sm:text-4xl font-extrabold text-[#F3D27A]">
+                          {career.totalTrophies}
+                        </div>
+                      </div>
+
+                      <div className="bg-white rounded-2xl border border-[#E4DDF5] overflow-hidden shadow-sm">
+                        <div className="px-5 py-3.5 bg-[#FAF8FF] border-b border-[#E4DDF5]">
+                          <h3 className="text-sm font-extrabold text-[#241442]">
+                            Trophy Cabinet Matrix
+                          </h3>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse">
+                            <thead>
+                              <tr className="bg-[#241442] text-[#F3D27A] text-xs uppercase tracking-wider">
+                                <th className="py-3 px-4 font-extrabold">Trophy</th>
+                                {FORMATS.map((fmt) => (
+                                  <th key={fmt} className="py-3 px-3 text-center font-extrabold">
+                                    {fmt}
+                                  </th>
+                                ))}
+                                <th className="py-3 px-4 text-center font-extrabold bg-[#3A1C6E]">
+                                  Total
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#E4DDF5] text-xs sm:text-sm">
+                              {TROPHY_LIST.map((trophy) => {
+                                const rowTotal = FORMATS.reduce(
+                                  (sum, fmt) => sum + (byFormat[fmt].trophies[trophy] || 0),
+                                  0
+                                );
+                                return (
+                                  <tr key={trophy} className="hover:bg-[#FAF8FF]">
+                                    <td className="py-3 px-4 font-bold text-[#241442]">
+                                      {trophy}
+                                    </td>
+                                    {FORMATS.map((fmt) => (
+                                      <td
+                                        key={fmt}
+                                        className="py-3 px-3 text-center font-semibold text-[#1E1B2E]"
+                                      >
+                                        {byFormat[fmt].trophies[trophy] || 0}
+                                      </td>
+                                    ))}
+                                    <td className="py-3 px-4 text-center font-extrabold text-[#3A1C6E] bg-[#FAF8FF]">
+                                      {rowTotal}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </main>
+          </div>
+        );
+      }
+
+      // --- REUSABLE INPUT BOX ---
+      function InputBox({ label, value, onChange, type = 'number' }) {
+        return (
+          <label className="block bg-[#FAF8FF] border border-[#E4DDF5] focus-within:border-[#3A1C6E] rounded-xl p-2.5 transition">
+            <span className="block text-[11px] font-bold text-[#3A1C6E] mb-1 truncate">
+              {label}
+            </span>
+            <input
+              type={type}
+              min={type === 'number' ? '0' : undefined}
+              value={value}
+              onChange={(e) => onChange(e.target.value)}
+              className="w-full bg-white border border-[#E4DDF5] rounded-lg px-2.5 py-1.5 text-sm font-extrabold text-[#1E1B2E] focus:outline-none focus:border-[#E5B84B]"
+            />
+          </label>
+        );
+      }
+
+      // --- REUSABLE FORMAT MATRIX TABLE ---
+      function MatrixCard({ title, subtitle, rows, byFormat }) {
+        return (
+          <div className="bg-white rounded-2xl border border-[#E4DDF5] overflow-hidden shadow-sm">
+            <div className="px-5 py-3.5 bg-[#FAF8FF] border-b border-[#E4DDF5] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm sm:text-base font-extrabold text-[#241442]">{title}</h3>
+                <p className="text-[11px] text-gray-500">{subtitle}</p>
+              </div>
+              <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-[#E5B84B]/20 text-[#241442] border border-[#E5B84B]">
+                T8 • T10 • T12 • T15
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-[#241442] text-[#F3D27A] text-xs uppercase tracking-wider">
+                    <th className="py-3 px-4 font-extrabold">Metric</th>
+                    {FORMATS.map((fmt) => (
+                      <th key={fmt} className="py-3 px-3 text-center font-extrabold">
+                        {fmt}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E4DDF5] text-xs sm:text-sm">
+                  {rows.map((row) => (
+                    <tr
+                      key={row.label}
+                      className={row.highlight ? 'bg-[#FAF8FF]/80' : 'hover:bg-[#FAF8FF]'}
+                    >
+                      <td className="py-2.5 px-4 font-bold text-[#3A1C6E]">{row.label}</td>
+                      {FORMATS.map((fmt) => (
+                        <td
+                          key={fmt}
+                          className={`py-2.5 px-3 text-center ${
+                            row.highlight
+                              ? 'font-extrabold text-[#241442]'
+                              : 'font-semibold text-[#1E1B2E]'
+                          }`}
+                        >
+                          {row.getValue(byFormat[fmt])}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      }
+
+      const root = ReactDOM.createRoot(document.getElementById('root'));
+      root.render(<App />);
+    </script>
+  </body>
+</html>
